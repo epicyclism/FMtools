@@ -86,4 +86,13 @@ struct signal_wrap
 	{
 		return { data2_.data(), data2_.size() };
 	}
+
+	auto get_l() const
+	{
+		return data_;
+	}
+	auto get_r() const
+	{
+		return data2_;
+	}
 };

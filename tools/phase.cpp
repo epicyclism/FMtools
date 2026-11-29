@@ -15,8 +15,11 @@
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 
+#include <boost/asio.hpp>
+
+#include "constants.h"
 #include "audio_file_reader.h"
-#include "fftlib.h"
+#include "zero_crossing.h"
 
 constexpr uint32_t clp2(uint32_t v)
 {
@@ -124,17 +127,12 @@ int main(int ac, char** av)
 	}
 	if (ac > arg + 1)
 		from_chars(av[arg + 1], sample_rate);
-	signal_wrap<fp_t> sw(av[arg], AUDIO_FILE_STEREO);
-	auto [ptr, len] = sw.get();
-	if (len == 0)
+	signal_wrap<F> sw(av[arg], AUDIO_FILE_STEREO);
+	auto buf_l = sw.get_l();
+	auto buf_r = sw.get_r();
+	if (buf_l.empty() || buf_r.empty())
 	{
 		fmt::println(std::cerr, "Couldn't open <{}>", av[arg]);
-		return -1;
-	}
-	auto [ptr2, _] = sw.get2();
-	if(std::equal(ptr, ptr + len, ptr2))
-	{
-		fmt::println(std::cerr, "Input file <{}> is mono, not stereo", av[arg]);
 		return -1;
 	}
 	if (sample_rate == -1)
@@ -142,30 +140,36 @@ int main(int ac, char** av)
 	if (sample_rate == -1)
 		sample_rate = 96000; // default for raw file with nothing provided
 	fmt::println("# Input file: {}", av[arg]);
-	fmt::println("# Audio length: {}", len);
+	fmt::println("# Audio length: {}", buf_l.size());
 	fmt::println("# Sample rate: {}", sample_rate);
 	if (rp.inner != 0.0 || rp.outer != 1.0 || rp.duration != 1.0)
 		fmt::println("# Radial parameters: inner = {}, outer = {}, duration = {}", rp.inner, rp.outer, rp.duration);
-	// use an fft width greater than the sample rate. we don't need super fine resolution, just enough to get the harmonics.
-	auto fft = make_fft(clp2(sample_rate), window_t::HFT248D);
-	fmt::println("# FFT width: {}", fft->width());
 	fmt::println("# plot phase difference between channels with gnuplot : plot 'phase.dat' with lines smooth acsplines");
 
-	int tm = 0;
-	size_t offset = 0;
-	while (offset + fft->width() < len)
+	boost::asio::thread_pool pool(2);
+	std::vector<F> phase1;
+	std::vector<F> phase2;
+	double avl = 0.0;
+	double avr = 0.0;
+	boost::asio::post(pool, [&]() {
+		phase1 = collect_zero_crossings(buf_l);
+		avl = average_zero_crossing_interval(phase1);
+	});
+	boost::asio::post(pool, [&]() {	
+		phase2 = collect_zero_crossings(buf_r);
+		avr = average_zero_crossing_interval(phase1);
+	});
+	pool.join();
+
+	double tm = 0.0;
+	samples_to_angle sta(zero_crossing_frequency(avl, sample_rate), sample_rate);
+	auto il = phase1.begin();
+	auto ir = phase2.begin();
+	for(; il != phase1.end(); ++il, ++ir)
 	{
-		auto [ob, oe] = (*fft).cmplx(ptr + offset, ptr + offset + fft->width());
-		const auto mx1 = std::max_element(ob, ob + fft->width() / 4, [](auto &l, auto &r) { return l.real() < r.real(); });
-		const auto bin = std::distance(ob, mx1);
-		const auto phase1 = ob[bin];
-		auto [ob2, oe2] = (*fft).cmplx(ptr2 + offset, ptr2 + offset + fft->width());
-		const auto mx2 = std::max_element(ob2, ob2 + fft->width() / 4, [](auto &l, auto &r) { return l.real() < r.real(); });
-		const auto bin2 = std::distance(ob2, mx2);
-		const auto phase2 = ob2[bin2];
-		fmt::println("{} {:.6f}", time_to_radius(tm, rp), phase1.imag() - phase2.imag());
-		offset += sample_rate;
-		++tm;
+		tm += *il / sample_rate;
+		fmt::println("{} {:.6f}", time_to_radius(tm, rp), sta(*il - *ir));
 	}
+	//fmt::println("{} {:.6f}", time_to_radius(tm, rp), mod_pi(phase1.imag() - phase2.imag()));
 	fmt::println("# Processed {} seconds of audio", tm);
 }
